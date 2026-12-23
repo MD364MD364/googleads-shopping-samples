@@ -158,6 +158,16 @@ MERCHANT_BATCH_SIZE = 50
 MERCHANT_MAX_WORKERS = 8
 MERCHANT_REQUEST_TIMEOUT = 30
 
+# BCU-144: Spire UDF "producthightlights" (spelled so in Spire; highlights
+# separated by commas) is sent as Merchant Center product highlights. From
+# 14.12 to 17.12.2026 it was "Primary Search", but search terms must not go
+# there. Google accepts 2-100 highlights of up to 150 characters each and
+# disapproves a product that has only one.
+PRODUCT_HIGHLIGHT_UDF = 'producthightlights'
+PRODUCT_HIGHLIGHT_LIMIT = 100
+PRODUCT_HIGHLIGHT_MAX_CHARS = 150
+PRODUCT_HIGHLIGHT_MIN_COUNT = 2
+
 
 _merchant_credentials = None
 
@@ -254,6 +264,7 @@ def content_style_product_to_merchant_input(product, country):
         "itemGroupTitle",
         "identifierExists",
         "variantOptions",
+        "productHighlights",
     ]
     for field in simple_fields:
         if field in product and product[field] not in (None, "", []):
@@ -844,6 +855,37 @@ def apply_google_feed_udf_fields(product, custom_fields, overwrite=False):
         )
 
 
+def get_product_highlights(value, limit=PRODUCT_HIGHLIGHT_LIMIT):
+    """First `limit` highlights from the Spire UDF, cleaned up for productHighlights.
+
+    Returns [] when fewer than two usable terms are left, so that the field is
+    not sent at all.
+    """
+    highlights = []
+    seen = set()
+
+    for term in clean_feed_text(value).split(','):
+        term = ' '.join(term.split())
+        key = term.lower()
+        if not term or len(term) > PRODUCT_HIGHLIGHT_MAX_CHARS or key in seen:
+            continue
+
+        seen.add(key)
+        highlights.append(term)
+        if len(highlights) == limit:
+            break
+
+    if len(highlights) < PRODUCT_HIGHLIGHT_MIN_COUNT:
+        return []
+    return highlights
+
+
+def apply_product_highlights(product, custom_fields):
+    highlights = get_product_highlights(custom_fields.get(PRODUCT_HIGHLIGHT_UDF, ''))
+    if highlights:
+        product['productHighlights'] = highlights
+
+
 def flatten_category_segments(value):
     if value is None:
         return []
@@ -1129,6 +1171,7 @@ def main(argv):
 
             productGeneral['customLabel0'] = get_google_custom_label0(custom_fields)
             apply_google_feed_udf_fields(productGeneral, custom_fields)
+            apply_product_highlights(productGeneral, custom_fields)
 
             # Handle size
             sizeSet = False
@@ -1349,6 +1392,9 @@ def main(argv):
                     variantCA['itemGroupId'] = prod['parent_product_code']
                     variantCA['customLabel0'] = get_google_custom_label0(custom_fields, parent_cf) + '-CA'
                     apply_google_feed_udf_fields(variantCA, parent_cf)
+                    # A variant without its own highlights takes the parent's.
+                    if 'productHighlights' not in variantCA:
+                        apply_product_highlights(variantCA, parent_cf)
                     apply_product_type_from_bigcommerce(variantCA, v3client, parentBigcID)
 
                     apply_google_variant_fields(
